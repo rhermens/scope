@@ -23,10 +23,106 @@ use crate::{
     syntax::{ReferenceOwner, SymbolDocument, load_symbols},
 };
 
+#[derive(Clone)]
 struct Entry {
     name: OsString,
     path: PathBuf,
     is_dir: bool,
+}
+
+enum ExplorerRow {
+    Entry { entry: Entry, depth: usize },
+    Notice { message: String, depth: usize },
+}
+
+struct FileTree {
+    root_entries: io::Result<Vec<Entry>>,
+    expanded: HashMap<PathBuf, io::Result<Vec<Entry>>>,
+    rows: Vec<ExplorerRow>,
+}
+
+impl FileTree {
+    fn new(root_entries: io::Result<Vec<Entry>>) -> Self {
+        let mut tree = Self {
+            root_entries,
+            expanded: HashMap::new(),
+            rows: Vec::new(),
+        };
+        tree.rebuild();
+        tree
+    }
+
+    fn toggle_folder(&mut self, folder: PathBuf) {
+        if self.expanded.remove(&folder).is_none() {
+            let entries = read_entries(&folder);
+            self.expanded.insert(folder, entries);
+        }
+        self.rebuild();
+    }
+
+    fn reveal(&mut self, root: &Path, path: &Path) -> Option<usize> {
+        let parent = path.parent().filter(|parent| parent.starts_with(root))?;
+        let folders: Vec<_> = parent
+            .ancestors()
+            .take_while(|&folder| folder != root)
+            .collect();
+        let mut changed = false;
+        for folder in folders.into_iter().rev() {
+            self.expanded
+                .entry(folder.to_path_buf())
+                .or_insert_with(|| {
+                    changed = true;
+                    read_entries(folder)
+                });
+        }
+        if changed {
+            self.rebuild();
+        }
+        self.rows
+            .iter()
+            .position(|row| matches!(row, ExplorerRow::Entry { entry, .. } if entry.path == path))
+    }
+
+    fn rebuild(&mut self) {
+        self.rows.clear();
+        Self::append_rows(&self.root_entries, &self.expanded, 0, &mut self.rows);
+    }
+
+    fn append_rows(
+        entries: &io::Result<Vec<Entry>>,
+        expanded: &HashMap<PathBuf, io::Result<Vec<Entry>>>,
+        depth: usize,
+        rows: &mut Vec<ExplorerRow>,
+    ) {
+        let message = match entries {
+            Ok(entries) if !entries.is_empty() => {
+                for entry in entries {
+                    rows.push(ExplorerRow::Entry {
+                        entry: entry.clone(),
+                        depth,
+                    });
+                    if entry.is_dir
+                        && let Some(children) = expanded.get(&entry.path)
+                    {
+                        Self::append_rows(children, expanded, depth + 1, rows);
+                    }
+                }
+                return;
+            }
+            Ok(_) => "Empty folder".into(),
+            Err(error) => format!("Can't open folder: {error}"),
+        };
+        rows.push(ExplorerRow::Notice { message, depth });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExplorerIcon {
+    ChevronRight,
+    ChevronDown,
+    Folder,
+    OpenFolder,
+    File,
 }
 
 fn read_entries(directory: &Path) -> io::Result<Vec<Entry>> {
@@ -349,6 +445,69 @@ mod file_picker_tests {
     }
 }
 
+#[cfg(test)]
+mod file_tree_tests {
+    use super::*;
+
+    fn visible_entries(root: &Path, tree: &FileTree) -> Vec<(PathBuf, usize)> {
+        tree.rows
+            .iter()
+            .filter_map(|row| match row {
+                ExplorerRow::Entry { entry, depth } => {
+                    Some((entry.path.strip_prefix(root).unwrap().to_path_buf(), *depth))
+                }
+                ExplorerRow::Notice { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folders_expand_inline_and_collapse_without_removing_siblings() -> io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let src = root.join("src");
+        fs::create_dir(&src)?;
+        fs::write(src.join("main.rs"), "")?;
+        fs::write(root.join("README.md"), "")?;
+
+        let mut tree = FileTree::new(read_entries(root));
+        let top_level = vec![(PathBuf::from("src"), 0), (PathBuf::from("README.md"), 0)];
+        assert_eq!(visible_entries(root, &tree), top_level);
+
+        tree.toggle_folder(src.clone());
+        assert_eq!(
+            visible_entries(root, &tree),
+            [
+                (PathBuf::from("src"), 0),
+                (PathBuf::from("src/main.rs"), 1),
+                (PathBuf::from("README.md"), 0),
+            ],
+        );
+        tree.toggle_folder(src);
+        assert_eq!(visible_entries(root, &tree), top_level);
+        Ok(())
+    }
+
+    #[test]
+    fn revealing_a_file_expands_its_ancestors_only() -> io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        fs::create_dir_all(root.join("src/nested"))?;
+        fs::create_dir(root.join("docs"))?;
+        let path = root.join("src/nested/main.rs");
+        fs::write(&path, "")?;
+
+        let mut tree = FileTree::new(read_entries(root));
+        let index = tree.reveal(root, &path).expect("revealed file");
+        assert!(matches!(
+            &tree.rows[index],
+            ExplorerRow::Entry { entry, depth: 2 } if entry.path == path
+        ));
+        assert!(!tree.expanded.contains_key(&root.join("docs")));
+        Ok(())
+    }
+}
+
 const CHROME_BG: u32 = 0x09090b;
 const PANE_BG: u32 = 0x17171c;
 const CARD_BG: u32 = 0x1d1d24;
@@ -407,8 +566,7 @@ impl GraphIgnoreFilter {
 
 pub(crate) struct FileBrowser {
     root: PathBuf,
-    directory: PathBuf,
-    entries: io::Result<Vec<Entry>>,
+    file_tree: FileTree,
     preview: Option<Preview>,
     picker: Option<FilePicker>,
     workspace_focus: gpui::FocusHandle,
@@ -443,8 +601,7 @@ impl FileBrowser {
             cx.background_executor(),
         );
         let mut browser = Self {
-            directory: root.clone(),
-            entries,
+            file_tree: FileTree::new(entries),
             root,
             preview: None,
             picker: None,
@@ -496,28 +653,23 @@ impl FileBrowser {
         );
     }
 
-    fn open_directory(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
-        self.show_directory_entries(directory);
-        self.preview = None;
-        self.clear_references();
+    fn toggle_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.file_tree.toggle_folder(path);
         cx.notify();
     }
 
-    fn show_directory_entries(&mut self, directory: PathBuf) {
-        self.entries = read_entries(&directory);
-        self.directory = directory;
-        self.entries_scroll = UniformListScrollHandle::new();
+    fn reveal_file_in_tree(&mut self, path: &Path) {
+        if let Some(index) = self.file_tree.reveal(&self.root, path) {
+            self.entries_scroll
+                .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        }
     }
 
-    fn open_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Ok(entries) = &self.entries else { return };
-        let Some(entry) = entries.get(index) else {
-            return;
-        };
-        if entry.is_dir {
-            self.open_directory(entry.path.clone(), cx);
+    fn open_entry(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        if is_dir {
+            self.toggle_folder(path, cx);
         } else {
-            self.open_file(entry.path.clone(), cx);
+            self.open_file(path, cx);
         }
     }
 
@@ -545,18 +697,7 @@ impl FileBrowser {
     }
 
     fn show_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if let Some(directory) = path
-            .parent()
-            .filter(|&directory| directory != self.directory.as_path())
-        {
-            self.show_directory_entries(directory.to_path_buf());
-        }
-        if let Ok(entries) = &self.entries
-            && let Some(index) = entries.iter().position(|entry| entry.path == path)
-        {
-            self.entries_scroll
-                .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
-        }
+        self.reveal_file_in_tree(&path);
         let document = load_symbols(&path);
         self.clear_references();
         let references = if document.as_ref().is_ok_and(|document| {
@@ -739,41 +880,134 @@ impl FileBrowser {
         );
     }
 
-    fn render_entry(&self, index: usize, entry: &Entry, cx: &Context<Self>) -> Stateful<Div> {
-        let selected = self.preview.as_ref().is_some_and(|p| p.path == entry.path);
-        let name = entry.name.to_string_lossy();
-        let label = if entry.is_dir {
-            format!("▸  {name}")
-        } else {
-            name.into_owned()
+    fn render_entry(&self, index: usize, row: &ExplorerRow, cx: &Context<Self>) -> Stateful<Div> {
+        let depth = match row {
+            ExplorerRow::Entry { depth, .. } | ExplorerRow::Notice { depth, .. } => *depth,
         };
-        div()
+        let row_container = div()
             .id(index)
             .w_full()
             .h(px(26.))
-            .px_3()
+            .pl(px(8. + depth as f32 * 14.))
+            .pr_2()
             .flex()
             .items_center()
-            .rounded_md()
+            .gap_1()
+            .rounded_md();
+        let entry = match row {
+            ExplorerRow::Entry { entry, .. } => entry,
+            ExplorerRow::Notice { message, .. } => {
+                return row_container
+                    .text_xs()
+                    .text_color(rgb(MUTED_TEXT))
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .child(Self::ellipsized_text("folder-notice", message.clone()));
+            }
+        };
+        let selected = self.preview.as_ref().is_some_and(|p| p.path == entry.path);
+        let path = entry.path.clone();
+        let is_dir = entry.is_dir;
+        let name = entry.name.to_string_lossy().into_owned();
+        let expanded = self.file_tree.expanded.contains_key(&entry.path);
+        let icon = match (is_dir, expanded) {
+            (true, true) => ExplorerIcon::OpenFolder,
+            (true, false) => ExplorerIcon::Folder,
+            (false, _) => ExplorerIcon::File,
+        };
+        row_container
+            .role(gpui::Role::Button)
+            .aria_label(name.clone())
+            .when(is_dir, |row| row.aria_expanded(expanded))
             .cursor_pointer()
             .when(selected, |row| row.bg(rgb(ACTIVE_BG)))
             .hover(|row| row.bg(rgb(if selected { ACTIVE_BG } else { HOVER_BG })))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_entry(index, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_entry(path.clone(), is_dir, cx)))
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .children(is_dir.then(|| {
+                        Self::render_explorer_icon(if expanded {
+                            ExplorerIcon::ChevronDown
+                        } else {
+                            ExplorerIcon::ChevronRight
+                        })
+                    })),
+            )
+            .child(Self::render_explorer_icon(icon))
             .child(
                 div()
                     .min_w_0()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .overflow_hidden()
-                    .child(Self::ellipsized_text("entry-name", label)),
+                    .child(Self::ellipsized_text("entry-name", name)),
             )
     }
 
+    fn render_explorer_icon(icon: ExplorerIcon) -> impl IntoElement {
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let mut path = PathBuilder::stroke(px(1.25));
+                let mut stroke = |points: &[(f32, f32)]| {
+                    let (&(x, y), rest) = points.split_first().expect("Icon stroke is nonempty");
+                    path.move_to(bounds.origin + point(px(x), px(y)));
+                    for &(x, y) in rest {
+                        path.line_to(bounds.origin + point(px(x), px(y)));
+                    }
+                };
+                match icon {
+                    ExplorerIcon::ChevronRight => stroke(&[(6., 4.), (10., 8.), (6., 12.)]),
+                    ExplorerIcon::ChevronDown => stroke(&[(4., 6.), (8., 10.), (12., 6.)]),
+                    ExplorerIcon::Folder => stroke(&[
+                        (2., 13.),
+                        (2., 4.),
+                        (6., 4.),
+                        (8., 6.),
+                        (14., 6.),
+                        (14., 13.),
+                        (2., 13.),
+                    ]),
+                    ExplorerIcon::OpenFolder => {
+                        stroke(&[
+                            (2., 13.),
+                            (2., 4.),
+                            (6., 4.),
+                            (8., 6.),
+                            (13., 6.),
+                            (13., 8.),
+                        ]);
+                        stroke(&[(2., 13.), (4., 8.), (15., 8.), (13., 13.), (2., 13.)]);
+                    }
+                    ExplorerIcon::File => {
+                        stroke(&[
+                            (4., 2.),
+                            (9., 2.),
+                            (13., 6.),
+                            (13., 14.),
+                            (4., 14.),
+                            (4., 2.),
+                        ]);
+                        stroke(&[(9., 2.), (9., 6.), (13., 6.)]);
+                    }
+                }
+                if let Ok(path) = path.build() {
+                    let color = match icon {
+                        ExplorerIcon::Folder | ExplorerIcon::OpenFolder => ACCENT,
+                        _ => MUTED_TEXT,
+                    };
+                    window.paint_path(path, rgb(color));
+                }
+            },
+        )
+        .size(px(16.))
+        .flex_shrink_0()
+    }
+
     fn render_browser(&self, width: gpui::Pixels, cx: &Context<Self>) -> impl IntoElement {
-        let parent = self
-            .directory
-            .parent()
-            .filter(|_| self.directory != self.root);
         div()
             .flex()
             .flex_col()
@@ -785,65 +1019,47 @@ impl FileBrowser {
             .bg(rgb(CHROME_BG))
             .child(
                 div()
-                    .px_3()
+                    .px_2()
                     .py_2()
                     .border_b_1()
                     .border_color(rgb(BORDER_COLOR))
                     .text_xs()
-                    .text_color(rgb(MUTED_TEXT))
-                    .whitespace_nowrap()
-                    .text_ellipsis_start()
-                    .overflow_hidden()
-                    .child(Self::ellipsized_text(
-                        "directory-path",
-                        self.directory.display().to_string(),
-                    )),
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Explorer"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED_TEXT))
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .overflow_hidden()
+                            .child(Self::ellipsized_text(
+                                "workspace-path",
+                                self.root.display().to_string(),
+                            )),
+                    ),
             )
-            .children(parent.map(|parent| {
-                let parent = parent.to_path_buf();
-                div()
-                    .id("parent-directory")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(HOVER_BG)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_directory(parent.clone(), cx);
-                    }))
-                    .child("↑  Parent folder")
-            }))
-            .child(match &self.entries {
-                Ok(entries) if !entries.is_empty() => uniform_list(
-                    "directory-entries",
-                    entries.len(),
+            .child(
+                uniform_list(
+                    "explorer-entries",
+                    self.file_tree.rows.len(),
                     cx.processor(|this, range: Range<usize>, _, cx| {
-                        let Ok(entries) = &this.entries else {
-                            return Vec::new();
-                        };
                         range
                             .filter_map(|index| {
-                                entries
+                                this.file_tree
+                                    .rows
                                     .get(index)
-                                    .map(|entry| this.render_entry(index, entry, cx))
+                                    .map(|row| this.render_entry(index, row, cx))
                             })
                             .collect::<Vec<_>>()
                     }),
                 )
                 .flex_1()
                 .min_h_0()
-                .track_scroll(&self.entries_scroll)
-                .into_any_element(),
-                Ok(_) => div()
-                    .p_3()
-                    .text_color(rgb(MUTED_TEXT))
-                    .child("Empty folder")
-                    .into_any_element(),
-                Err(error) => div()
-                    .p_3()
-                    .child(format!("Can't open folder: {error}"))
-                    .into_any_element(),
-            })
+                .track_scroll(&self.entries_scroll),
+            )
     }
 
     fn sidebar_width_limit(window_width: gpui::Pixels) -> gpui::Pixels {
