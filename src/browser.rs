@@ -1420,7 +1420,7 @@ impl FileBrowser {
             .flex()
             .items_start()
             .child(column().when(expanded, |column| match groups {
-                Some([]) => column.child(Self::branch_label("No visible references")),
+                Some([]) => column.child(Self::branch_label("No visible uses")),
                 Some(groups) => {
                     column.child(self.render_reference_groups(index, groups, graph, cx))
                 }
@@ -1461,7 +1461,7 @@ impl FileBrowser {
         let (label_id, label, spinner_id, inset) = match direction {
             BranchDirection::Incoming => (
                 "reference-loading-label",
-                "Checking references…",
+                "Finding uses…",
                 "reference-loading-spinner",
                 8.,
             ),
@@ -1987,7 +1987,7 @@ impl FileBrowser {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(Self::branch_label("References")),
+                                                .child(Self::branch_label("Used by")),
                                         )
                                         .child(
                                             div()
@@ -2015,13 +2015,7 @@ impl FileBrowser {
                     ReferenceLookup::Complete(Err(error)) => Some(error),
                     _ => None,
                 },
-                |panel, error| {
-                    panel.child(
-                        div()
-                            .pt_1()
-                            .child(format!("Can't check references: {error}")),
-                    )
-                },
+                |panel, error| panel.child(div().pt_1().child(format!("Can't find uses: {error}"))),
             )
     }
 
@@ -2041,8 +2035,8 @@ impl FileBrowser {
         let checking_references = self.checking_references();
         let checking_dependencies = self.checking_dependencies();
         let activity = match (checking_references, checking_dependencies) {
-            (true, true) => "Checking workspace references and dependencies…",
-            (true, false) => "Checking workspace references…",
+            (true, true) => "Finding uses and checking dependencies…",
+            (true, false) => "Finding workspace uses…",
             (false, true) => "Checking workspace dependencies…",
             (false, false) => "Idle",
         };
