@@ -1,4 +1,5 @@
 mod browser;
+mod github;
 mod references;
 mod symbols;
 mod syntax;
