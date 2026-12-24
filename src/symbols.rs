@@ -16,6 +16,7 @@ pub(crate) struct DeclaredSymbol {
     pub(crate) kind: String,
     pub(crate) scope: String,
     pub(crate) line: usize,
+    pub(crate) offset: usize,
     pub(crate) reference_position: Option<Position>,
 }
 
@@ -44,7 +45,8 @@ pub(crate) fn rust(root: Node<'_>, source: &str) -> DeclaredSymbols {
                 kind,
                 visibility.unwrap_or("module and descendants"),
                 name,
-                visibility.map(|_| symbol_position(name, source)),
+                visibility.map(|_| name),
+                source,
             );
         }
     }
@@ -89,7 +91,8 @@ fn rust_reexports(clause: Node<'_>, source: &str, scope: &str, result: &mut Decl
                         "re-export",
                         scope,
                         node,
-                        Some(symbol_position(node, source)),
+                        Some(node),
+                        source,
                     );
                 }
             }
@@ -118,7 +121,8 @@ pub(crate) fn ecmascript(root: Node<'_>, source: &str) -> DeclaredSymbols {
                 "binding",
                 "export default",
                 default,
-                Some(symbol_position(anchor, source)),
+                Some(anchor),
+                source,
             );
         } else if let Some(declaration) = export.child_by_field_name("declaration") {
             ecmascript_declaration(declaration, source, &mut result);
@@ -238,13 +242,7 @@ fn named_children_rev(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 
 impl DeclaredSymbols {
     fn push(&mut self, name: Node<'_>, source: &str, kind: &str, scope: &str) {
-        self.push_label(
-            text(name, source),
-            kind,
-            scope,
-            name,
-            Some(symbol_position(name, source)),
-        );
+        self.push_label(text(name, source), kind, scope, name, Some(name), source);
     }
 
     fn push_label(
@@ -253,7 +251,8 @@ impl DeclaredSymbols {
         kind: &str,
         scope: &str,
         at: Node<'_>,
-        reference_position: Option<Position>,
+        anchor: Option<Node<'_>>,
+        source: &str,
     ) {
         if !label.is_empty() {
             self.items.push(DeclaredSymbol {
@@ -261,7 +260,8 @@ impl DeclaredSymbols {
                 kind: kind.to_owned(),
                 scope: scope.to_owned(),
                 line: at.start_position().row + 1,
-                reference_position,
+                offset: anchor.unwrap_or(at).start_byte(),
+                reference_position: anchor.map(|node| symbol_position(node, source)),
             });
         }
     }
