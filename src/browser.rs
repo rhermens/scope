@@ -828,9 +828,87 @@ impl GraphIgnoreFilter {
     }
 }
 
+struct PullRequest {
+    number: u64,
+    title: String,
+    url: async_lsp::lsp_types::Url,
+}
+
+impl PullRequest {
+    async fn for_current_branch(root: &Path) -> Option<Self> {
+        let mut command = async_process::Command::new("gh");
+        command
+            .args(["pr", "view", "--json", "number,title,url,state"])
+            .current_dir(root)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = match futures::future::select(
+            Box::pin(command.output()),
+            Timer::after(Duration::from_secs(8)),
+        )
+        .await
+        {
+            futures::future::Either::Left((output, _)) => output.ok()?,
+            futures::future::Either::Right(_) => return None,
+        };
+        if !output.status.success() {
+            return None;
+        }
+        Self::from_json(&output.stdout)
+    }
+
+    fn from_json(stdout: &[u8]) -> Option<Self> {
+        let pull_request: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+        if pull_request.get("state")?.as_str()? != "OPEN" {
+            return None;
+        }
+
+        let number = pull_request.get("number")?.as_u64()?;
+        let title = pull_request.get("title")?.as_str()?.to_owned();
+        let url = async_lsp::lsp_types::Url::parse(pull_request.get("url")?.as_str()?).ok()?;
+        if number == 0 || !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+            return None;
+        }
+        Some(Self { number, title, url })
+    }
+}
+
+#[cfg(test)]
+mod pull_request_tests {
+    use super::*;
+
+    #[test]
+    fn only_open_pull_requests_get_a_toolbar_link() {
+        let response = |state, url| {
+            serde_json::json!({
+                "number": 42,
+                "title": "Improve file explorer",
+                "state": state,
+                "url": url,
+            })
+            .to_string()
+        };
+        let url = "https://github.com/example/scope/pull/42";
+        let pr = PullRequest::from_json(response("OPEN", url).as_bytes()).unwrap();
+        assert_eq!(pr.number, 42);
+        assert_eq!(pr.title, "Improve file explorer");
+        assert_eq!(pr.url.as_str(), url);
+        for state in ["CLOSED", "MERGED"] {
+            assert!(PullRequest::from_json(response(state, url).as_bytes()).is_none());
+        }
+        assert!(PullRequest::from_json(response("OPEN", "file:///tmp/pr").as_bytes()).is_none());
+        assert!(PullRequest::from_json(b"not JSON").is_none());
+    }
+}
+
 pub(crate) struct FileBrowser {
     root: PathBuf,
     file_tree: FileTree,
+    pull_request: Option<PullRequest>,
+    pull_request_task: Option<Task<()>>,
+    _pull_request_activation: gpui::Subscription,
     preview: Option<Preview>,
     picker: Option<FilePicker>,
     workspace_focus: gpui::FocusHandle,
@@ -864,8 +942,16 @@ impl FileBrowser {
                 .map(|entry| entry.path.as_path()),
             cx.background_executor(),
         );
+        let pull_request_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_pull_request(cx);
+            }
+        });
         let mut browser = Self {
             file_tree: FileTree::new(entries),
+            pull_request: None,
+            pull_request_task: None,
+            _pull_request_activation: pull_request_activation,
             root,
             preview: None,
             picker: None,
@@ -885,10 +971,29 @@ impl FileBrowser {
             reference_task: None,
         };
         browser.enable_graph_ignore_filter(cx);
+        browser.refresh_pull_request(cx);
         for startup in startups {
             browser.track_startup(startup, cx);
         }
         browser
+    }
+
+    fn refresh_pull_request(&mut self, cx: &mut Context<Self>) {
+        if self.pull_request_task.is_some() {
+            return;
+        }
+        let root = self.root.clone();
+        let lookup = cx
+            .background_executor()
+            .spawn(async move { PullRequest::for_current_branch(&root).await });
+        self.pull_request_task = Some(cx.spawn(async move |this, cx| {
+            let pull_request = lookup.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pull_request_task = None;
+                this.pull_request = pull_request;
+                cx.notify();
+            });
+        }));
     }
 
     fn track_startup(&mut self, (name, startup): Startup, cx: &mut Context<Self>) {
@@ -2082,6 +2187,9 @@ impl FileBrowser {
                     .on_click(cx.listener(|this, _, window, cx| this.open_file_picker(window, cx)))
                     .child("Find file…"),
             )
+            .when_some(self.pull_request.as_ref(), |bar, pr| {
+                bar.child(Self::render_pull_request(pr, cx))
+            })
             .child(Self::status_item("activity-status", activity, None).flex_1())
             .child(
                 Self::status_item(
@@ -2090,6 +2198,38 @@ impl FileBrowser {
                     starting.then_some("startup-spinner"),
                 )
                 .max_w(relative(0.7)),
+            )
+    }
+
+    fn render_pull_request(pr: &PullRequest, cx: &Context<Self>) -> Stateful<Div> {
+        let label = format!("PR #{}", pr.number);
+        let url = pr.url.clone();
+        div()
+            .id("branch-pull-request")
+            .role(gpui::Role::Button)
+            .aria_label(format!("{label}: {}", pr.title))
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .max_w(relative(0.35))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|button| button.bg(rgb(HOVER_BG)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url.as_str())))
+            .child(div().flex_shrink_0().text_color(rgb(ACCENT)).child(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .child(Self::ellipsized_text(
+                        "pull-request-title",
+                        pr.title.clone(),
+                    )),
             )
     }
 
