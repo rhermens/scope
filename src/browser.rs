@@ -46,10 +46,17 @@ fn read_entries(directory: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+enum ReferenceLookup {
+    Pending,
+    Scheduled,
+    Checking,
+    Complete(ReferenceResult),
+}
+
 struct Preview {
     path: PathBuf,
     document: io::Result<SymbolDocument>,
-    referenced_symbols: Option<ReferenceResult>,
+    references: ReferenceLookup,
 }
 
 struct DependencyLookup {
@@ -159,6 +166,189 @@ impl gpui::Render for TextTooltip {
     }
 }
 
+gpui::actions!(scope, [OpenFilePicker]);
+
+struct FilePicker {
+    focus: gpui::FocusHandle,
+    previous_focus: Option<gpui::FocusHandle>,
+    query: String,
+    cursor: usize,
+    index: Option<std::sync::Arc<FileIndex>>,
+    matches: Vec<usize>,
+    selected: usize,
+    scroll: UniformListScrollHandle,
+    _index_task: Task<()>,
+    search_task: Option<Task<()>>,
+    searching: bool,
+}
+
+struct FileIndex {
+    paths: Vec<PathBuf>,
+    labels: Vec<String>,
+}
+
+impl FileIndex {
+    fn load(root: &Path) -> Self {
+        Self::from_paths(Self::visible_paths(root).collect())
+    }
+
+    fn visible_paths(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+        ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
+            .build()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+            .filter_map(move |entry| entry.path().strip_prefix(root).ok().map(Path::to_path_buf))
+    }
+
+    fn from_paths(mut paths: Vec<PathBuf>) -> Self {
+        paths.sort_unstable();
+        paths.dedup();
+
+        let labels: Vec<_> = paths
+            .iter()
+            .map(|path| path.to_string_lossy().replace(['\n', '\r', '\t'], " "))
+            .collect();
+        Self { paths, labels }
+    }
+
+    fn search(&self, query: &str) -> Vec<usize> {
+        let query = query.to_lowercase();
+        let mut matches: Vec<_> = self
+            .labels
+            .iter()
+            .enumerate()
+            .filter_map(|(index, label)| {
+                let label = label.to_lowercase();
+                let mut rest = label.as_str();
+                let mut start = None;
+                let mut end = 0;
+                for ch in query.chars() {
+                    let offset = rest.find(ch)?;
+                    start.get_or_insert(end + offset);
+                    end += offset + ch.len_utf8();
+                    rest = &label[end..];
+                }
+                let start = start.unwrap_or(0);
+                Some((end - start, start, label.len(), index))
+            })
+            .collect();
+        matches.sort_unstable();
+        matches.into_iter().map(|(_, _, _, index)| index).collect()
+    }
+}
+
+#[cfg(test)]
+mod file_picker_tests {
+    use super::*;
+
+    fn fixture() -> FileIndex {
+        FileIndex::from_paths(
+            ["src/picker.rs", "src/path_cache.rs", "README.md"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn search_ranks_compact_case_insensitive_matches_first() {
+        let index = fixture();
+        let paths: Vec<_> = index
+            .search("PCR")
+            .into_iter()
+            .map(|row| index.paths[row].as_path())
+            .collect();
+        assert_eq!(
+            paths,
+            [Path::new("src/picker.rs"), Path::new("src/path_cache.rs")]
+        );
+        assert!(index.search("zzz").is_empty());
+    }
+
+    #[test]
+    fn file_index_respects_gitignore_and_excludes_git_metadata() -> io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        fs::write(root.join(".gitignore"), "*.log\n")?;
+        fs::write(root.join("ignored.log"), "")?;
+        fs::write(root.join(".visible"), "")?;
+        fs::write(root.join("visible.rs"), "")?;
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".git/config"), "")?;
+
+        assert_eq!(
+            FileIndex::load(root).paths,
+            [".gitignore", ".visible", "visible.rs"].map(PathBuf::from),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn graph_ignore_filter_hides_references_and_dependency_targets() -> io::Result<()> {
+        use crate::references::Dependency;
+
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join(".gitignore"), "*.log\n")?;
+        fs::write(root.join("src/.ignore"), "*.rs\n!keep.rs\n")?;
+        let visible = Path::new("src/keep.rs");
+        let ignored = Path::new("src/generated.rs");
+        let log = Path::new("debug.log");
+        for path in [visible, ignored, log] {
+            fs::write(root.join(path), "")?;
+        }
+
+        let reference = |path: &Path| ReferenceGroup {
+            path: path.into(),
+            parent: ReferenceOwner::Module,
+            nodes: Vec::new(),
+        };
+        let row = ReferencedSymbol {
+            index: 0,
+            groups: vec![reference(visible), reference(ignored)],
+        };
+        let dependency = |path: &Path| Dependency {
+            path: path.into(),
+            owner: ReferenceOwner::Module,
+            exported_parent: None,
+            line: 1,
+        };
+        let groups = [
+            DependencyGroup {
+                caller: ReferenceOwner::Module,
+                dependencies: vec![dependency(ignored), dependency(visible)],
+            },
+            DependencyGroup {
+                caller: ReferenceOwner::Unknown,
+                dependencies: vec![dependency(log)],
+            },
+        ];
+
+        let filter = GraphIgnoreFilter::On(FileIndex::visible_paths(root).collect());
+        let refs: Vec<_> = filter
+            .reference_groups(&row)
+            .map(|group| group.path.as_path())
+            .collect();
+        assert_eq!(refs, [visible]);
+
+        let deps: Vec<_> = filter.dependency_groups(&groups).collect();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].1.len(), 1);
+        assert_eq!(deps[0].1[0].path.as_path(), visible);
+
+        let off = GraphIgnoreFilter::Off;
+        assert_eq!(off.reference_groups(&row).count(), 2);
+        let deps: Vec<_> = off.dependency_groups(&groups).collect();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].1.len(), 2);
+        Ok(())
+    }
+}
+
 const CHROME_BG: u32 = 0x09090b;
 const PANE_BG: u32 = 0x17171c;
 const CARD_BG: u32 = 0x1d1d24;
@@ -177,16 +367,57 @@ struct ServerStartup {
     _task: Task<()>,
 }
 
+enum GraphIgnoreFilter {
+    Off,
+    Loading { _task: Task<()> },
+    On(HashSet<PathBuf>),
+}
+
+impl GraphIgnoreFilter {
+    fn includes(&self, path: &Path) -> bool {
+        match self {
+            Self::Off | Self::Loading { .. } => true,
+            Self::On(paths) => paths.contains(path),
+        }
+    }
+
+    fn reference_groups<'a>(
+        &'a self,
+        row: &'a ReferencedSymbol,
+    ) -> impl Iterator<Item = &'a ReferenceGroup> {
+        row.groups
+            .iter()
+            .filter(move |group| self.includes(&group.path))
+    }
+
+    fn dependency_groups<'a>(
+        &'a self,
+        groups: &'a [DependencyGroup],
+    ) -> impl Iterator<Item = (&'a ReferenceOwner, Vec<&'a crate::references::Dependency>)> {
+        groups.iter().filter_map(move |group| {
+            let dependencies: Vec<_> = group
+                .dependencies
+                .iter()
+                .filter(|dependency| self.includes(&dependency.path))
+                .collect();
+            (!dependencies.is_empty()).then_some((&group.caller, dependencies))
+        })
+    }
+}
+
 pub(crate) struct FileBrowser {
     root: PathBuf,
     directory: PathBuf,
     entries: io::Result<Vec<Entry>>,
     preview: Option<Preview>,
+    picker: Option<FilePicker>,
+    workspace_focus: gpui::FocusHandle,
     file_history: Vec<PathBuf>,
     entries_scroll: UniformListScrollHandle,
     sidebar_width: gpui::Pixels,
     sidebar_visible: bool,
     graph_scroll: ScrollHandle,
+    graph_ignore_filter: GraphIgnoreFilter,
     reference_client: ReferenceClient,
     server_startup: BTreeMap<&'static str, ServerStartup>,
     expanded_symbols: HashSet<usize>,
@@ -197,7 +428,9 @@ pub(crate) struct FileBrowser {
 }
 
 impl FileBrowser {
-    pub(crate) fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let workspace_focus = cx.focus_handle();
+        workspace_focus.focus(window, cx);
         let entries = read_entries(&root);
         let mut reference_client = ReferenceClient::default();
         let startups = reference_client.start_workspace(
@@ -214,11 +447,14 @@ impl FileBrowser {
             entries,
             root,
             preview: None,
+            picker: None,
+            workspace_focus,
             file_history: Vec::new(),
             entries_scroll: UniformListScrollHandle::new(),
             sidebar_width: px(SIDEBAR_DEFAULT_WIDTH),
             sidebar_visible: true,
             graph_scroll: ScrollHandle::new(),
+            graph_ignore_filter: GraphIgnoreFilter::Off,
             reference_client,
             server_startup: BTreeMap::new(),
             expanded_symbols: HashSet::new(),
@@ -227,6 +463,7 @@ impl FileBrowser {
             dependency_lookups: HashMap::new(),
             reference_task: None,
         };
+        browser.enable_graph_ignore_filter(cx);
         for startup in startups {
             browser.track_startup(startup, cx);
         }
@@ -322,39 +559,94 @@ impl FileBrowser {
         }
         let document = load_symbols(&path);
         self.clear_references();
-        if let Ok(document) = &document {
-            let target = ReferenceTarget::for_document(path.clone(), document);
-            let (result, startup) =
-                self.reference_client
-                    .lookup(&self.root, target, cx.background_executor());
-            if let Some(startup) = startup {
-                self.track_startup(startup, cx);
-            }
-            self.reference_task = Some(cx.spawn(async move |this, cx| {
-                let result = result.await.unwrap_or_else(|_| {
-                    Err("The language server disconnected. Reopen the file to retry.".into())
-                });
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(preview) = &mut this.preview {
-                        let sole_symbol = match result.as_deref() {
-                            Ok([symbol]) => Some(symbol.index),
-                            _ => None,
-                        };
-                        preview.referenced_symbols = Some(result);
-                        if let Some(index) = sole_symbol {
-                            this.expand_symbol(index, cx);
-                        }
-                        cx.notify();
-                    }
-                });
-            }));
-        }
+        let references = if document.as_ref().is_ok_and(|document| {
+            document
+                .symbols
+                .items
+                .iter()
+                .any(|symbol| symbol.reference_position.is_some())
+        }) {
+            ReferenceLookup::Pending
+        } else {
+            ReferenceLookup::Complete(Ok(Vec::new()))
+        };
         self.preview = Some(Preview {
             path,
             document,
-            referenced_symbols: None,
+            references,
         });
         cx.notify();
+    }
+
+    fn start_graph_lookup(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if !matches!(preview.references, ReferenceLookup::Scheduled) {
+            return;
+        }
+        let Ok(document) = &preview.document else {
+            return;
+        };
+        preview.references = ReferenceLookup::Checking;
+        let target = ReferenceTarget::for_document(preview.path.clone(), document);
+        let lookup =
+            self.reference_client
+                .lookup_graph(&self.root, target, cx.background_executor());
+        if let Some(startup) = lookup.startup {
+            self.track_startup(startup, cx);
+        }
+        for (index, result) in lookup.dependencies {
+            self.watch_dependencies(index, result, cx);
+        }
+        let references = lookup.references;
+        self.reference_task = Some(cx.spawn(async move |this, cx| {
+            let result = references.await.unwrap_or_else(|_| {
+                Err("The language server disconnected. Reopen the file to retry.".into())
+            });
+            let _ = this.update(cx, |this, cx| {
+                if let Some(preview) = &mut this.preview {
+                    let sole_symbol = match result.as_deref() {
+                        Ok([symbol]) => Some(symbol.index),
+                        _ => None,
+                    };
+                    preview.references = ReferenceLookup::Complete(result);
+                    if let Some(index) = sole_symbol.filter(|_| this.expanded_symbols.is_empty()) {
+                        this.expand_symbol(index, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn toggle_graph_ignore_filter(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.graph_ignore_filter, GraphIgnoreFilter::Off) {
+            self.enable_graph_ignore_filter(cx);
+        } else {
+            self.graph_ignore_filter = GraphIgnoreFilter::Off;
+            self.expanded_groups.clear();
+            self.graph_pages.clear();
+        }
+        cx.notify();
+    }
+
+    fn enable_graph_ignore_filter(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let load = cx
+            .background_executor()
+            .spawn(async move { FileIndex::visible_paths(&root).collect::<HashSet<_>>() });
+        let task = cx.spawn(async move |this, cx| {
+            let paths = load.await;
+            let _ = this.update(cx, |this, cx| {
+                this.graph_ignore_filter = GraphIgnoreFilter::On(paths);
+                this.expanded_groups.clear();
+                this.graph_pages.clear();
+                cx.notify();
+            });
+        });
+        self.graph_ignore_filter = GraphIgnoreFilter::Loading { _task: task };
     }
 
     fn clear_references(&mut self) {
@@ -371,7 +663,7 @@ impl FileBrowser {
             if self
                 .dependency_lookups
                 .get(&index)
-                .is_some_and(|lookup| !matches!(lookup.result, Some(Ok(_))))
+                .is_some_and(|lookup| matches!(lookup.result, Some(Err(_))))
             {
                 self.dependency_lookups.remove(&index);
             }
@@ -383,7 +675,14 @@ impl FileBrowser {
 
     fn expand_symbol(&mut self, index: usize, cx: &mut Context<Self>) {
         self.expanded_symbols.insert(index);
-        if !self.dependency_lookups.contains_key(&index) {
+        if !self.dependency_lookups.contains_key(&index)
+            && self.preview.as_ref().is_some_and(|preview| {
+                matches!(
+                    preview.references,
+                    ReferenceLookup::Checking | ReferenceLookup::Complete(_)
+                )
+            })
+        {
             self.load_dependencies(index, cx);
         }
     }
@@ -411,6 +710,15 @@ impl FileBrowser {
         if let Some(startup) = startup {
             self.track_startup(startup, cx);
         }
+        self.watch_dependencies(index, result, cx);
+    }
+
+    fn watch_dependencies(
+        &mut self,
+        index: usize,
+        result: futures::channel::oneshot::Receiver<DependencyResult>,
+        cx: &mut Context<Self>,
+    ) {
         let task = cx.spawn(async move |this, cx| {
             let result = result.await.unwrap_or_else(|_| {
                 Err("The language server disconnected. Reopen the node to retry.".into())
@@ -556,16 +864,19 @@ impl FileBrowser {
     fn render_symbol_node(
         &self,
         symbol: &DeclaredSymbol,
-        row: &ReferencedSymbol,
+        index: usize,
+        groups: Option<&[&ReferenceGroup]>,
         cx: &Context<Self>,
     ) -> Div {
-        let index = row.index;
         let expanded = self.expanded_symbols.contains(&index);
-        let count = row
-            .groups
-            .iter()
-            .map(|group| group.nodes.len())
-            .sum::<usize>();
+        let arrow = if expanded { "▴" } else { "▾" };
+        let indicator = match groups {
+            Some(groups) => {
+                let count = groups.iter().map(|group| group.nodes.len()).sum::<usize>();
+                format!("{count} {arrow}")
+            }
+            None => arrow.into(),
+        };
         let card = div()
             .id(("symbol-node", index))
             .h(px(BRANCH_HEADING_HEIGHT + 2.))
@@ -599,7 +910,7 @@ impl FileBrowser {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgb(ACCENT))
-                            .child(format!("{count} {}", if expanded { "▴" } else { "▾" })),
+                            .child(indicator),
                     ),
             )
             .child(
@@ -618,13 +929,22 @@ impl FileBrowser {
         div()
             .flex()
             .items_start()
-            .child(column().when(expanded, |column| {
-                column.child(self.render_reference_groups(index, &row.groups, cx))
+            .child(column().when(expanded, |column| match groups {
+                Some([]) => column.child(Self::branch_label("No visible references")),
+                Some(groups) => column.child(self.render_reference_groups(index, groups, cx)),
+                None if symbol.reference_position.is_some() && self.checking_references() => {
+                    column.child(Self::render_branch_loading(
+                        index,
+                        BranchDirection::Incoming,
+                    ))
+                }
+                None => column,
             }))
             .child(column().child(card))
-            .child(column().when(expanded, |column| {
-                column.child(self.render_dependencies(index, cx))
-            }))
+            .child(column().when(
+                expanded && self.dependency_lookups.contains_key(&index),
+                |column| column.child(self.render_dependencies(index, cx)),
+            ))
     }
 
     fn render_dependencies(&self, index: usize, cx: &Context<Self>) -> Div {
@@ -633,26 +953,37 @@ impl FileBrowser {
             .get(&index)
             .and_then(|lookup| lookup.result.as_ref());
         let message = match status {
-            None => {
-                return div().child(
-                    div()
-                        .id(("dependency-loading", index))
-                        .pl(px(BRANCH_INSET + 8.))
-                        .py_1()
-                        .text_xs()
-                        .text_color(rgb(MUTED_TEXT))
-                        .child(Self::status_item(
-                            "dependency-loading-label",
-                            "Checking dependencies…",
-                            Some("dependency-loading-spinner"),
-                        )),
-                );
-            }
+            None => return Self::render_branch_loading(index, BranchDirection::Outgoing),
             Some(Err(error)) => format!("Can't check dependencies: {error}"),
-            Some(Ok(groups)) if groups.is_empty() => "No workspace dependencies".into(),
             Some(Ok(groups)) => return self.render_dependency_groups(index, groups, cx),
         };
         Self::branch_label(message).pl(px(BRANCH_INSET + 8.))
+    }
+
+    fn render_branch_loading(index: usize, direction: BranchDirection) -> Div {
+        let (label_id, label, spinner_id, inset) = match direction {
+            BranchDirection::Incoming => (
+                "reference-loading-label",
+                "Checking references…",
+                "reference-loading-spinner",
+                8.,
+            ),
+            BranchDirection::Outgoing => (
+                "dependency-loading-label",
+                "Checking dependencies…",
+                "dependency-loading-spinner",
+                BRANCH_INSET + 8.,
+            ),
+        };
+        div().child(
+            div()
+                .id((spinner_id, index))
+                .pl(px(inset))
+                .py_1()
+                .text_xs()
+                .text_color(rgb(MUTED_TEXT))
+                .child(Self::status_item(label_id, label, Some(spinner_id))),
+        )
     }
 
     fn branch_label(label: impl Into<gpui::SharedString>) -> Div {
@@ -667,7 +998,7 @@ impl FileBrowser {
     fn render_reference_groups(
         &self,
         symbol: usize,
-        groups: &[ReferenceGroup],
+        groups: &[&ReferenceGroup],
         cx: &Context<Self>,
     ) -> Div {
         let key = GraphPageKey::Groups(symbol, BranchDirection::Incoming);
@@ -751,68 +1082,71 @@ impl FileBrowser {
         groups: &[DependencyGroup],
         cx: &Context<Self>,
     ) -> Div {
+        let visible_groups: Vec<_> = self.graph_ignore_filter.dependency_groups(groups).collect();
+        if visible_groups.is_empty() {
+            let message = if groups.is_empty() {
+                "No workspace dependencies"
+            } else {
+                "No unignored workspace dependencies"
+            };
+            return Self::branch_label(message).pl(px(BRANCH_INSET + 8.));
+        }
         let key = GraphPageKey::Groups(symbol, BranchDirection::Outgoing);
-        let page = self.graph_page(key, groups.len());
+        let page = self.graph_page(key, visible_groups.len());
         let start = page.range.start;
         let end = page.range.end;
         div()
             .flex()
             .flex_col()
-            .children(
-                groups[page.range.clone()]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, group)| {
-                        let index = start + offset;
-                        let detail = match &group.caller {
-                            ReferenceOwner::Named { line, .. } => format!("Line {line}"),
-                            _ => "Calling scope".into(),
-                        };
-                        let rows = |range: Range<usize>| {
-                            group.dependencies[range]
-                                .iter()
-                                .map(|dependency| {
-                                    let name = Self::owner_name(&dependency.owner);
-                                    let label = match &dependency.exported_parent {
-                                        Some(parent) => {
-                                            format!("{} · {name}", Self::owner_name(parent))
-                                        }
-                                        None => name.to_owned(),
-                                    };
-                                    let row = div()
-                                        .pl_4()
-                                        .pr_2()
-                                        .py_1()
-                                        .child(Self::render_reference_label(&label, 0))
-                                        .child(Self::branch_detail(format!(
-                                            "{}:{}",
-                                            dependency.path.display(),
-                                            dependency.line
-                                        )));
-                                    self.render_file_link(row, &dependency.path, cx)
-                                })
-                                .collect()
-                        };
-                        self.render_branch_card(
-                            (symbol, BranchDirection::Outgoing, index),
-                            BranchHeading {
-                                label: Self::render_reference_label(
-                                    Self::owner_name(&group.caller),
-                                    0,
-                                ),
-                                detail,
-                                path: None,
-                            },
-                            (group.dependencies.len(), rows),
-                            Self::render_branch_edge(
-                                BranchDirection::Outgoing,
-                                index == start,
-                                index + 1 == end,
-                            ),
-                            cx,
-                        )
-                    }),
-            )
+            .children(visible_groups[page.range.clone()].iter().enumerate().map(
+                |(offset, (caller, dependencies))| {
+                    let index = start + offset;
+                    let detail = match caller {
+                        ReferenceOwner::Named { line, .. } => format!("Line {line}"),
+                        _ => "Calling scope".into(),
+                    };
+                    let rows = |range: Range<usize>| {
+                        dependencies[range]
+                            .iter()
+                            .map(|dependency| {
+                                let name = Self::owner_name(&dependency.owner);
+                                let label = match &dependency.exported_parent {
+                                    Some(parent) => {
+                                        format!("{} · {name}", Self::owner_name(parent))
+                                    }
+                                    None => name.to_owned(),
+                                };
+                                let row = div()
+                                    .pl_4()
+                                    .pr_2()
+                                    .py_1()
+                                    .child(Self::render_reference_label(&label, 0))
+                                    .child(Self::branch_detail(format!(
+                                        "{}:{}",
+                                        dependency.path.display(),
+                                        dependency.line
+                                    )));
+                                self.render_file_link(row, &dependency.path, cx)
+                            })
+                            .collect()
+                    };
+                    self.render_branch_card(
+                        (symbol, BranchDirection::Outgoing, index),
+                        BranchHeading {
+                            label: Self::render_reference_label(Self::owner_name(caller), 0),
+                            detail,
+                            path: None,
+                        },
+                        (dependencies.len(), rows),
+                        Self::render_branch_edge(
+                            BranchDirection::Outgoing,
+                            index == start,
+                            index + 1 == end,
+                        ),
+                        cx,
+                    )
+                },
+            ))
             .when(page.count > 1, |groups| {
                 groups.child(self.render_graph_pager(key, &page, cx))
             })
@@ -1103,6 +1437,10 @@ impl FileBrowser {
         document: &SymbolDocument,
         cx: &Context<Self>,
     ) -> Div {
+        let rows = match &preview.references {
+            ReferenceLookup::Complete(Ok(rows)) => Some(rows.as_slice()),
+            _ => None,
+        };
         div()
             .flex_1()
             .min_w_0()
@@ -1111,91 +1449,109 @@ impl FileBrowser {
             .flex_col()
             .px_4()
             .pb_3()
-            .when(document.symbols.unresolved_reexports, |panel| {
+            .when(document.symbols.items.is_empty(), |panel| {
+                panel.child(Self::branch_label("No symbols found").pt_1())
+            })
+            .when(!document.symbols.items.is_empty(), |panel| {
                 panel.child(
                     div()
-                        .pt_1()
-                        .text_xs()
-                        .text_color(rgb(MUTED_TEXT))
-                        .child("Wildcard re-exports not resolved"),
-                )
-            })
-            .child(match &preview.referenced_symbols {
-                None => Self::status_item(
-                    "reference-loading-label",
-                    "Checking references…",
-                    Some("reference-loading-spinner"),
-                )
-                .pt_1()
-                .text_color(rgb(MUTED_TEXT))
-                .into_any_element(),
-                Some(Err(error)) => div()
-                    .pt_1()
-                    .child(format!("Can't check references: {error}"))
-                    .into_any_element(),
-                Some(Ok(rows)) if rows.is_empty() => div()
-                    .pt_1()
-                    .child("No symbols have workspace references.")
-                    .into_any_element(),
-                Some(Ok(rows)) => div()
-                    .id("reference-graph")
-                    .mt_2()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .track_scroll(&self.graph_scroll)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(px(480.))
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Self::branch_label("References")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Self::branch_label("Symbol")),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Self::branch_label("Dependencies")
-                                                .pl(px(BRANCH_INSET + 8.)),
+                        .id("reference-graph")
+                        .mt_2()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .track_scroll(&self.graph_scroll)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(480.))
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Self::branch_label("References")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Self::branch_label("Symbol")),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Self::branch_label("Dependencies")
+                                                    .pl(px(BRANCH_INSET + 8.)),
+                                            ),
                                         ),
-                                    ),
-                            )
-                            .children(rows.iter().filter_map(|row| {
-                                let symbol = document.symbols.items.get(row.index)?;
-                                Some(self.render_symbol_node(symbol, row, cx))
-                            })),
-                    )
-                    .into_any_element(),
+                                )
+                                .children(document.symbols.items.iter().enumerate().map(
+                                    |(index, symbol)| {
+                                        let groups: Option<Vec<_>> = rows.map(|rows| {
+                                            rows.binary_search_by_key(&index, |row| row.index)
+                                                .ok()
+                                                .map(|row| {
+                                                    self.graph_ignore_filter
+                                                        .reference_groups(&rows[row])
+                                                })
+                                                .into_iter()
+                                                .flatten()
+                                                .collect()
+                                        });
+                                        self.render_symbol_node(
+                                            symbol,
+                                            index,
+                                            groups.as_deref(),
+                                            cx,
+                                        )
+                                    },
+                                )),
+                        ),
+                )
             })
+            .when(document.symbols.unresolved_reexports, |panel| {
+                panel.child(Self::branch_label("Wildcard re-exports not resolved").pt_1())
+            })
+            .when_some(
+                match &preview.references {
+                    ReferenceLookup::Complete(Err(error)) => Some(error),
+                    _ => None,
+                },
+                |panel, error| {
+                    panel.child(
+                        div()
+                            .pt_1()
+                            .child(format!("Can't check references: {error}")),
+                    )
+                },
+            )
+    }
+
+    fn checking_dependencies(&self) -> bool {
+        self.dependency_lookups
+            .values()
+            .any(|lookup| lookup.result.is_none())
+    }
+
+    fn checking_references(&self) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|preview| matches!(preview.references, ReferenceLookup::Checking))
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> Div {
-        let checking_references = self.preview.as_ref().is_some_and(|preview| {
-            preview.document.is_ok() && preview.referenced_symbols.is_none()
-        });
-        let checking_dependencies = self
-            .dependency_lookups
-            .values()
-            .any(|lookup| lookup.result.is_none());
-        let activity = if checking_references {
-            "Checking workspace references…"
-        } else if checking_dependencies {
-            "Checking workspace dependencies…"
-        } else {
-            "Idle"
+        let checking_references = self.checking_references();
+        let checking_dependencies = self.checking_dependencies();
+        let activity = match (checking_references, checking_dependencies) {
+            (true, true) => "Checking workspace references and dependencies…",
+            (true, false) => "Checking workspace references…",
+            (false, true) => "Checking workspace dependencies…",
+            (false, false) => "Idle",
         };
         let starting = self
             .server_startup
@@ -1227,13 +1583,19 @@ impl FileBrowser {
             .text_color(rgb(MUTED_TEXT))
             .child(self.render_sidebar_toggle(cx))
             .child(
-                Self::status_item(
-                    "activity-status",
-                    activity,
-                    (checking_references || checking_dependencies).then_some("activity-spinner"),
-                )
-                .flex_1(),
+                div()
+                    .id("open-file-picker")
+                    .role(gpui::Role::Button)
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|button| button.bg(rgb(HOVER_BG)))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_file_picker(window, cx)))
+                    .child("Find file…"),
             )
+            .child(Self::status_item("activity-status", activity, None).flex_1())
             .child(
                 Self::status_item(
                     "lsp-status",
@@ -1241,6 +1603,379 @@ impl FileBrowser {
                     starting.then_some("startup-spinner"),
                 )
                 .max_w(relative(0.7)),
+            )
+    }
+
+    fn open_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.picker {
+            picker.focus.focus(window, cx);
+            return;
+        }
+
+        let root = self.root.clone();
+        let load = cx
+            .background_executor()
+            .spawn(async move { FileIndex::load(&root) });
+        let task = cx.spawn(async move |this, cx| {
+            let index = std::sync::Arc::new(load.await);
+            let _ = this.update(cx, |this, cx| {
+                if let Some(picker) = &mut this.picker {
+                    picker.index = Some(index);
+                    this.search_picker(cx);
+                }
+            });
+        });
+        let previous_focus = window.focused(cx);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.picker = Some(FilePicker {
+            focus,
+            previous_focus,
+            query: String::new(),
+            cursor: 0,
+            index: None,
+            matches: Vec::new(),
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
+            _index_task: task,
+            search_task: None,
+            searching: false,
+        });
+        cx.notify();
+    }
+
+    fn close_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = self.picker.take() {
+            picker
+                .previous_focus
+                .as_ref()
+                .unwrap_or(&self.workspace_focus)
+                .focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn search_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let Some(index) = picker.index.clone() else {
+            cx.notify();
+            return;
+        };
+        picker.search_task = None;
+        picker.selected = 0;
+        picker.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        if picker.query.is_empty() {
+            picker.searching = false;
+            picker.matches = (0..index.paths.len()).collect();
+        } else {
+            picker.searching = true;
+            picker.matches.clear();
+            let query = picker.query.clone();
+            let search = cx.background_executor().spawn(async move {
+                Timer::after(Duration::from_millis(45)).await;
+                index.search(&query)
+            });
+            picker.search_task = Some(cx.spawn(async move |this, cx| {
+                let matches = search.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(picker) = &mut this.picker {
+                        picker.matches = matches;
+                        picker.searching = false;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn picker_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let key = &event.keystroke;
+        let editing = match key.key.as_str() {
+            "escape" => {
+                self.close_file_picker(window, cx);
+                false
+            }
+            "enter" => {
+                let selected = picker.selected;
+                self.open_picker_result(selected, window, cx);
+                false
+            }
+            "up" | "down" if !picker.matches.is_empty() => {
+                picker.selected = if key.key == "up" {
+                    picker.selected.saturating_sub(1)
+                } else {
+                    (picker.selected + 1).min(picker.matches.len() - 1)
+                };
+                picker
+                    .scroll
+                    .scroll_to_item(picker.selected, gpui::ScrollStrategy::Nearest);
+                false
+            }
+            "left" | "right" | "home" | "end" => {
+                picker.cursor = match key.key.as_str() {
+                    "left" => picker.query[..picker.cursor]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(offset, _)| offset),
+                    "right" => {
+                        picker.cursor
+                            + picker.query[picker.cursor..]
+                                .chars()
+                                .next()
+                                .map_or(0, char::len_utf8)
+                    }
+                    "home" => 0,
+                    _ => picker.query.len(),
+                };
+                false
+            }
+            "backspace" if picker.cursor > 0 => {
+                let offset = picker.query[..picker.cursor]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(offset, _)| offset);
+                picker.query.drain(offset..picker.cursor);
+                picker.cursor = offset;
+                true
+            }
+            "delete" if picker.cursor < picker.query.len() => {
+                let count = picker.query[picker.cursor..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+                picker.query.drain(picker.cursor..picker.cursor + count);
+                true
+            }
+            "v" if key.modifiers.control || key.modifiers.platform => {
+                let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                    return;
+                };
+                let value = value.replace(['\n', '\r', '\0'], " ");
+                picker.query.insert_str(picker.cursor, &value);
+                picker.cursor += value.len();
+                true
+            }
+            _ if !key.modifiers.control && !key.modifiers.platform => {
+                let Some(value) = key
+                    .key_char
+                    .as_deref()
+                    .filter(|s| !s.chars().any(char::is_control))
+                else {
+                    return;
+                };
+                picker.query.insert_str(picker.cursor, value);
+                picker.cursor += value.len();
+                true
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        if editing {
+            self.search_picker(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn open_picker_result(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &self.picker else { return };
+        let Some(path) = picker
+            .matches
+            .get(row)
+            .and_then(|&index| picker.index.as_ref()?.paths.get(index))
+        else {
+            return;
+        };
+        let path = self.root.join(path);
+        self.close_file_picker(window, cx);
+        self.open_file(path, cx);
+    }
+
+    fn render_file_picker(&self, picker: &FilePicker, cx: &Context<Self>) -> Div {
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘P"
+        } else {
+            "Ctrl+P"
+        };
+        let query = if picker.query.is_empty() {
+            "Type a file name or path…".to_owned()
+        } else {
+            format!(
+                "{}│{}",
+                &picker.query[..picker.cursor],
+                &picker.query[picker.cursor..]
+            )
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(64.))
+            .px_4()
+            .child(
+                div()
+                    .id("file-picker-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x000000a0))
+                    .occlude()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.close_file_picker(window, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("file-picker")
+                    .relative()
+                    .w(px(600.))
+                    .max_w_full()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(BORDER_COLOR))
+                    .bg(rgb(PANE_BG))
+                    .overflow_hidden()
+                    .occlude()
+                    .role(gpui::Role::Dialog)
+                    .aria_label("Find workspace file")
+                    .track_focus(&picker.focus)
+                    .on_key_down(cx.listener(Self::picker_key_down))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .text_color(rgb(MUTED_TEXT))
+                            .text_xs()
+                            .child("Find workspace file")
+                            .child(shortcut),
+                    )
+                    .child(
+                        div()
+                            .mx_3()
+                            .mb_2()
+                            .px_2()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(ACCENT))
+                            .bg(rgb(CARD_BG))
+                            .text_color(rgb(if picker.query.is_empty() {
+                                MUTED_TEXT
+                            } else {
+                                TEXT_COLOR
+                            }))
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .overflow_hidden()
+                            .child(query),
+                    )
+                    .child(
+                        match (
+                            picker.index.is_some(),
+                            picker.searching,
+                            picker.matches.len(),
+                        ) {
+                            (false, _, _) => Self::status_item(
+                                "picker-indexing-label",
+                                "Finding workspace files…",
+                                Some("picker-indexing-spinner"),
+                            )
+                            .px_3()
+                            .py_2()
+                            .into_any_element(),
+                            (_, true, _) => Self::status_item(
+                                "picker-matching-label",
+                                "Finding matches…",
+                                Some("picker-matching-spinner"),
+                            )
+                            .px_3()
+                            .py_2()
+                            .into_any_element(),
+                            (_, _, 0) => div()
+                                .px_3()
+                                .py_2()
+                                .text_color(rgb(MUTED_TEXT))
+                                .child("No matching files")
+                                .into_any_element(),
+                            (_, _, count) => uniform_list(
+                                "picker-results",
+                                count,
+                                cx.processor(|this, range: Range<usize>, _, cx| {
+                                    let Some(picker) = &this.picker else {
+                                        return Vec::new();
+                                    };
+                                    let Some(index) = &picker.index else {
+                                        return Vec::new();
+                                    };
+                                    range
+                                        .filter_map(|row| {
+                                            let label =
+                                                index.labels.get(*picker.matches.get(row)?)?;
+                                            Some(
+                                                div()
+                                                    .id(row)
+                                                    .h(px(26.))
+                                                    .px_3()
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .when(row == picker.selected, |item| {
+                                                        item.bg(rgb(ACTIVE_BG))
+                                                    })
+                                                    .hover(|item| item.bg(rgb(HOVER_BG)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_picker_result(
+                                                                row, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis_start()
+                                                            .overflow_hidden()
+                                                            .child(Self::ellipsized_text(
+                                                                "picker-path",
+                                                                label.clone(),
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                            .h(px(26. * count.min(9) as f32))
+                            .track_scroll(&picker.scroll)
+                            .into_any_element(),
+                        },
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(rgb(BORDER_COLOR))
+                            .text_color(rgb(MUTED_TEXT))
+                            .text_xs()
+                            .child("↑ ↓ Select · Enter Open · Esc Close"),
+                    ),
             )
     }
 
@@ -1407,6 +2142,7 @@ impl FileBrowser {
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .text_base()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1415,22 +2151,57 @@ impl FileBrowser {
                     .overflow_hidden()
                     .child(Self::ellipsized_text("preview-filename", title)),
             )
+            .when(self.preview.is_some(), |title| {
+                let (label, active) = match &self.graph_ignore_filter {
+                    GraphIgnoreFilter::Off => ("Hide ignored: Off", false),
+                    GraphIgnoreFilter::Loading { .. } => ("Hide ignored: Loading…", true),
+                    GraphIgnoreFilter::On(_) => ("Hide ignored: On", true),
+                };
+                title.child(
+                    div()
+                        .id("toggle-graph-ignore")
+                        .role(gpui::Role::Button)
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_xs()
+                        .bg(rgb(if active { ACTIVE_BG } else { CARD_BG }))
+                        .text_color(rgb(if active { ACCENT } else { TEXT_COLOR }))
+                        .cursor_pointer()
+                        .hover(|button| button.bg(rgb(HOVER_BG)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_graph_ignore_filter(cx)))
+                        .child(label),
+                )
+            })
     }
 }
 
 impl Render for FileBrowser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(preview) = &mut self.preview
+            && matches!(preview.references, ReferenceLookup::Pending)
+        {
+            // Paint the symbol list before starting either lookup.
+            preview.references = ReferenceLookup::Scheduled;
+            cx.on_next_frame(window, |this, _, cx| this.start_graph_lookup(cx));
+        }
         let sidebar_width = self
             .sidebar_width
             .min(Self::sidebar_width_limit(window.viewport_size().width));
         div()
             .id("workspace")
+            .track_focus(&self.workspace_focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(CHROME_BG))
             .text_color(rgb(TEXT_COLOR))
             .text_sm()
+            .on_action(cx.listener(|this, _: &OpenFilePicker, window, cx| {
+                this.open_file_picker(window, cx);
+            }))
             .on_drag_move(
                 cx.listener(|this, event: &gpui::DragMoveEvent<SidebarResize>, _, cx| {
                     let width = (event.event.position.x
@@ -1457,5 +2228,8 @@ impl Render for FileBrowser {
                     .child(self.render_preview(cx)),
             )
             .child(self.render_status_bar(cx))
+            .when_some(self.picker.as_ref(), |layout, picker| {
+                layout.child(self.render_file_picker(picker, cx))
+            })
     }
 }

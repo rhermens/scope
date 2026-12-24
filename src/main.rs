@@ -26,6 +26,17 @@ fn main() -> io::Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-p",
+                crate::browser::OpenFilePicker,
+                None,
+            )]);
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-p",
+                crate::browser::OpenFilePicker,
+                None,
+            )]);
             let bounds = Bounds::centered(None, size(px(800.), px(600.)), cx);
             let window = cx.open_window(
                 WindowOptions {
@@ -36,7 +47,7 @@ fn main() -> io::Result<()> {
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|cx| FileBrowser::new(cwd, cx)),
+                |window, cx| cx.new(|cx| FileBrowser::new(cwd, window, cx)),
             );
             cx.spawn(async move |cx| match window.await {
                 Ok(_) => cx.update(|cx| cx.activate(true)),

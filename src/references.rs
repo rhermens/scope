@@ -146,28 +146,81 @@ pub(crate) struct Dependency {
 pub(crate) type StartupResult = Result<(), String>;
 pub(crate) type Startup = (&'static str, oneshot::Receiver<StartupResult>);
 
-enum Query {
-    References {
-        target: ReferenceTarget,
-        reply: oneshot::Sender<ReferenceResult>,
-    },
-    Dependencies {
-        target: ReferenceTarget,
-        anchor: Position,
-        reply: oneshot::Sender<DependencyResult>,
-    },
+pub(crate) struct GraphLookup {
+    pub(crate) references: oneshot::Receiver<ReferenceResult>,
+    pub(crate) dependencies: Vec<(usize, oneshot::Receiver<DependencyResult>)>,
+    pub(crate) startup: Option<Startup>,
+}
+
+struct Query {
+    target: ReferenceTarget,
+    references: Option<oneshot::Sender<ReferenceResult>>,
+    dependencies: Vec<(Position, oneshot::Sender<DependencyResult>)>,
 }
 
 impl Query {
     fn fail(self, error: String) {
-        match self {
-            Self::References { reply, .. } => {
-                let _ = reply.send(Err(error));
-            }
-            Self::Dependencies { reply, .. } => {
-                let _ = reply.send(Err(error));
-            }
+        if let Some(reply) = self.references {
+            let _ = reply.send(Err(error.clone()));
         }
+        for (_, reply) in self.dependencies {
+            let _ = reply.send(Err(error.clone()));
+        }
+    }
+
+    async fn run(self, server: &mut ServerSocket, workspace: &Path, definitions_supported: bool) {
+        if self
+            .references
+            .as_ref()
+            .is_none_or(|reply| reply.is_canceled())
+            && self
+                .dependencies
+                .iter()
+                .all(|(_, reply)| reply.is_canceled())
+        {
+            return;
+        }
+        let (path, document) = match open_document(server, workspace, &self.target) {
+            Ok(document) => document,
+            Err(error) => return self.fail(error),
+        };
+        let mut dependency_server = server.clone();
+        let references = async {
+            if let Some(mut reply) = self.references
+                && !reply.is_canceled()
+            {
+                let result =
+                    find_referenced_symbols(server, workspace, &self.target, &document, &mut reply)
+                        .await;
+                let _ = reply.send(result);
+            }
+        };
+        let dependencies = async {
+            for (anchor, mut reply) in self.dependencies {
+                if reply.is_canceled() {
+                    continue;
+                }
+                let result = if definitions_supported {
+                    find_dependencies(
+                        &mut dependency_server,
+                        workspace,
+                        &self.target,
+                        (&path, &document),
+                        anchor,
+                        &mut reply,
+                    )
+                    .await
+                } else {
+                    Err("The language server does not support definition lookup".into())
+                };
+                let _ = reply.send(result);
+            }
+        };
+        // Both lookups use one open document on the same language server.
+        futures::future::join(references, dependencies).await;
+        let _ = server.did_close(DidCloseTextDocumentParams {
+            text_document: document,
+        });
     }
 }
 
@@ -220,25 +273,46 @@ impl ReferenceClient {
         (session, startup)
     }
 
-    pub(crate) fn lookup(
+    pub(crate) fn lookup_graph(
         &mut self,
         workspace: &Path,
         target: ReferenceTarget,
         executor: &BackgroundExecutor,
-    ) -> (oneshot::Receiver<ReferenceResult>, Option<Startup>) {
-        let (reply, result) = oneshot::channel();
+    ) -> GraphLookup {
+        let (reply, references) = oneshot::channel();
         if target.positions.is_empty() {
             let _ = reply.send(Ok(Vec::new()));
-            return (result, None);
+            return GraphLookup {
+                references,
+                dependencies: Vec::new(),
+                startup: None,
+            };
         }
+
+        let (requests, dependencies) = target
+            .positions
+            .iter()
+            .map(|&(index, anchor)| {
+                let (reply, result) = oneshot::channel();
+                ((anchor, reply), (index, result))
+            })
+            .unzip();
         let server = Server::for_language(target.language);
         let startup = self.enqueue(
             workspace,
             server,
-            Query::References { target, reply },
+            Query {
+                target,
+                references: Some(reply),
+                dependencies: requests,
+            },
             executor,
         );
-        (result, startup)
+        GraphLookup {
+            references,
+            dependencies,
+            startup,
+        }
     }
 
     pub(crate) fn dependencies(
@@ -253,10 +327,10 @@ impl ReferenceClient {
         let startup = self.enqueue(
             workspace,
             server,
-            Query::Dependencies {
+            Query {
                 target,
-                anchor,
-                reply,
+                references: None,
+                dependencies: vec![(anchor, reply)],
             },
             executor,
         );
@@ -457,25 +531,7 @@ async fn serve(
         Some(OneOf::Left(false)) | None
     );
     while let Some(query) = queries.next().await {
-        match query {
-            Query::References { target, mut reply } if !reply.is_canceled() => {
-                let result = find_referenced_symbols(server, workspace, target, &mut reply).await;
-                let _ = reply.send(result);
-            }
-            Query::Dependencies {
-                target,
-                anchor,
-                mut reply,
-            } if !reply.is_canceled() => {
-                let result = if definitions_supported {
-                    find_dependencies(server, workspace, target, anchor, &mut reply).await
-                } else {
-                    Err("The language server does not support definition lookup".into())
-                };
-                let _ = reply.send(result);
-            }
-            _ => {}
-        }
+        query.run(server, workspace, definitions_supported).await;
     }
     if matches!(
         wait_for(
@@ -522,14 +578,14 @@ fn open_document(
 async fn find_referenced_symbols(
     server: &mut ServerSocket,
     workspace: &Path,
-    target: ReferenceTarget,
+    target: &ReferenceTarget,
+    document: &TextDocumentIdentifier,
     reply: &mut oneshot::Sender<ReferenceResult>,
 ) -> ReferenceResult {
-    let (_, document) = open_document(server, workspace, &target)?;
     let lookup = async {
         let mut sources = HashMap::new();
         let mut symbols = Vec::new();
-        for (index, position) in target.positions {
+        for &(index, position) in &target.positions {
             let locations = wait_for(
                 server.references(ReferenceParams {
                     text_document_position: TextDocumentPositionParams {
@@ -560,16 +616,14 @@ async fn find_referenced_symbols(
         Either::Left((result, _)) => result,
         Either::Right(_) => Ok(Vec::new()),
     };
-    let _ = server.did_close(DidCloseTextDocumentParams {
-        text_document: document,
-    });
     result
 }
 
 async fn find_dependencies(
     server: &mut ServerSocket,
     workspace: &Path,
-    target: ReferenceTarget,
+    target: &ReferenceTarget,
+    document: (&Path, &TextDocumentIdentifier),
     anchor: Position,
     reply: &mut oneshot::Sender<DependencyResult>,
 ) -> DependencyResult {
@@ -578,7 +632,7 @@ async fn find_dependencies(
     let (scope, candidates) = source
         .dependency_scope(anchor)
         .ok_or("Can't locate the selected declaration")?;
-    let (path, document) = open_document(server, workspace, &target)?;
+    let (path, document) = document;
     let lookup = async {
         let mut locations = Vec::new();
         for position in candidates {
@@ -626,9 +680,6 @@ async fn find_dependencies(
         Either::Left((result, _)) => result.and_then(|result| result),
         Either::Right(_) => Ok(Vec::new()),
     };
-    let _ = server.did_close(DidCloseTextDocumentParams {
-        text_document: document.clone(),
-    });
     let mut groups: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut sources = HashMap::new();
     let relative = path.strip_prefix(workspace).ok();
@@ -910,22 +961,32 @@ mod tests {
             src.join("caller.rs"),
             "pub fn call() -> i32 { crate::answer() }\n",
         )?;
-        let references = lookup_from_file(project.path(), api.clone(), "answer")?;
-        assert_eq!(references, [location("src/caller.rs", 1, 31)]);
         let document = load_symbols(&api)?;
-        let anchor = document
+        let (index, anchor) = document
             .symbols
             .items
             .iter()
-            .find(|symbol| symbol.name == "answer")
-            .and_then(|symbol| symbol.reference_position)
+            .enumerate()
+            .find_map(|(index, symbol)| {
+                (symbol.name == "answer").then_some((index, symbol.reference_position?))
+            })
             .ok_or("Missing answer position")?;
         let target = ReferenceTarget::for_document(api, &document);
-        let groups = run_query(project.path(), Server::Rust, |reply| Query::Dependencies {
+        let (references_reply, references) = oneshot::channel();
+        let groups = run_query(project.path(), Server::Rust, |reply| Query {
             target,
-            anchor,
-            reply,
+            references: Some(references_reply),
+            dependencies: vec![(anchor, reply)],
         })?;
+        let rows = futures::executor::block_on(references)??;
+        let sites: Vec<_> = rows
+            .iter()
+            .filter(|row| row.index == index)
+            .flat_map(|row| &row.groups)
+            .flat_map(|group| &group.nodes)
+            .flat_map(|node| &node.sites)
+            .collect();
+        assert_eq!(sites, [&location("src/caller.rs", 1, 31)]);
         assert_eq!(groups.len(), 1);
         assert!(
             matches!(&groups[0].caller, ReferenceOwner::Named { name, .. } if name == "answer")
@@ -958,12 +1019,10 @@ mod tests {
             .reference_position
             .ok_or("Missing Runner position")?;
         let target = ReferenceTarget::for_document(api, &document);
-        let groups = run_query(project.path(), Server::TypeScript, |reply| {
-            Query::Dependencies {
-                target,
-                anchor,
-                reply,
-            }
+        let groups = run_query(project.path(), Server::TypeScript, |reply| Query {
+            target,
+            references: None,
+            dependencies: vec![(anchor, reply)],
         })?;
         assert_eq!(groups.len(), 2);
         assert!(
@@ -1036,7 +1095,11 @@ mod tests {
         target: ReferenceTarget,
     ) -> Result<Vec<ReferencedSymbol>, Box<dyn Error>> {
         run_query(workspace, Server::for_language(target.language), |reply| {
-            Query::References { target, reply }
+            Query {
+                target,
+                references: Some(reply),
+                dependencies: Vec::new(),
+            }
         })
     }
 
