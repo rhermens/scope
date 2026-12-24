@@ -17,6 +17,7 @@ use gpui::{
 };
 
 use crate::{
+    github::{PullRequest, PullRequestLookup},
     references::{
         Dependency, DependencyGroup, DependencyResult, ReferenceClient, ReferenceGroup,
         ReferenceNode, ReferenceResult, ReferenceTarget, ReferencedSymbol, Startup, StartupResult,
@@ -37,10 +38,56 @@ enum ExplorerRow {
     Notice { message: String, depth: usize },
 }
 
+struct PrFileFilter {
+    files: HashSet<PathBuf>,
+    folders: HashSet<PathBuf>,
+}
+
+impl PrFileFilter {
+    fn new(root: &Path, prefix: &Path, filenames: Vec<String>) -> Self {
+        let mut files = HashSet::new();
+        let mut folders = HashSet::new();
+        for filename in filenames {
+            let path = Path::new(&filename);
+            if !path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(prefix) else {
+                continue;
+            };
+            let local = root.join(relative);
+            if !local.is_file() {
+                continue;
+            }
+            folders.extend(
+                local
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|&folder| folder != root)
+                    .map(Path::to_path_buf),
+            );
+            files.insert(local);
+        }
+        Self { files, folders }
+    }
+
+    fn includes(&self, entry: &Entry) -> bool {
+        if entry.is_dir {
+            self.folders.contains(&entry.path)
+        } else {
+            self.files.contains(&entry.path)
+        }
+    }
+}
+
 struct FileTree {
     root_entries: io::Result<Vec<Entry>>,
     expanded: HashMap<PathBuf, io::Result<Vec<Entry>>>,
     rows: Vec<ExplorerRow>,
+    pr_filter: Option<PrFileFilter>,
 }
 
 impl FileTree {
@@ -49,6 +96,7 @@ impl FileTree {
             root_entries,
             expanded: HashMap::new(),
             rows: Vec::new(),
+            pr_filter: None,
         };
         tree.rebuild();
         tree
@@ -63,6 +111,13 @@ impl FileTree {
     }
 
     fn reveal(&mut self, root: &Path, path: &Path) -> Option<usize> {
+        if self
+            .pr_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.files.contains(path))
+        {
+            return None;
+        }
         let parent = path.parent().filter(|parent| parent.starts_with(root))?;
         let folders: Vec<_> = parent
             .ancestors()
@@ -85,20 +140,44 @@ impl FileTree {
             .position(|row| matches!(row, ExplorerRow::Entry { entry, .. } if entry.path == path))
     }
 
+    fn set_pr_filter(&mut self, root: &Path, filter: Option<PrFileFilter>) {
+        if let Some(filter) = &filter {
+            self.root_entries = read_entries(root);
+            for (path, entries) in &mut self.expanded {
+                if filter.folders.contains(path) {
+                    *entries = read_entries(path);
+                }
+            }
+        }
+        self.pr_filter = filter;
+        self.rebuild();
+    }
+
     fn rebuild(&mut self) {
         self.rows.clear();
-        Self::append_rows(&self.root_entries, &self.expanded, 0, &mut self.rows);
+        Self::append_rows(
+            &self.root_entries,
+            &self.expanded,
+            self.pr_filter.as_ref(),
+            0,
+            &mut self.rows,
+        );
     }
 
     fn append_rows(
         entries: &io::Result<Vec<Entry>>,
         expanded: &HashMap<PathBuf, io::Result<Vec<Entry>>>,
+        filter: Option<&PrFileFilter>,
         depth: usize,
         rows: &mut Vec<ExplorerRow>,
     ) {
         let message = match entries {
-            Ok(entries) if !entries.is_empty() => {
-                for entry in entries {
+            Ok(entries) => {
+                let start = rows.len();
+                for entry in entries
+                    .iter()
+                    .filter(|entry| filter.is_none_or(|filter| filter.includes(entry)))
+                {
                     rows.push(ExplorerRow::Entry {
                         entry: entry.clone(),
                         depth,
@@ -106,12 +185,18 @@ impl FileTree {
                     if entry.is_dir
                         && let Some(children) = expanded.get(&entry.path)
                     {
-                        Self::append_rows(children, expanded, depth + 1, rows);
+                        Self::append_rows(children, expanded, filter, depth + 1, rows);
                     }
                 }
-                return;
+                if rows.len() != start {
+                    return;
+                }
+                if filter.is_some() {
+                    "No PR files here".into()
+                } else {
+                    "Empty folder".into()
+                }
             }
-            Ok(_) => "Empty folder".into(),
             Err(error) => format!("Can't open folder: {error}"),
         };
         rows.push(ExplorerRow::Notice { message, depth });
@@ -769,6 +854,46 @@ mod file_tree_tests {
         assert!(!tree.expanded.contains_key(&root.join("docs")));
         Ok(())
     }
+
+    #[test]
+    fn pr_filter_keeps_changed_files_and_their_ancestors() -> io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let src = root.join("src");
+        fs::create_dir(&src)?;
+        fs::create_dir(root.join("docs"))?;
+        fs::write(src.join("changed.rs"), "")?;
+        fs::write(src.join("unchanged.rs"), "")?;
+        fs::write(root.join("README.md"), "")?;
+
+        let mut tree = FileTree::new(read_entries(root));
+        tree.toggle_folder(src);
+        let full = visible_entries(root, &tree);
+        let filter = PrFileFilter::new(
+            root,
+            Path::new("workspace"),
+            vec![
+                "workspace/src/changed.rs".into(),
+                "workspace/docs/removed.md".into(),
+                "outside/README.md".into(),
+                "workspace/../README.md".into(),
+            ],
+        );
+        tree.set_pr_filter(root, Some(filter));
+        assert_eq!(
+            visible_entries(root, &tree),
+            [
+                (PathBuf::from("src"), 0),
+                (PathBuf::from("src/changed.rs"), 1)
+            ],
+        );
+        assert!(tree.reveal(root, &root.join("README.md")).is_none());
+        assert_eq!(tree.reveal(root, &root.join("src/changed.rs")), Some(1));
+
+        tree.set_pr_filter(root, None);
+        assert_eq!(visible_entries(root, &tree), full);
+        Ok(())
+    }
 }
 
 const CHROME_BG: u32 = 0x09090b;
@@ -828,9 +953,20 @@ impl GraphIgnoreFilter {
     }
 }
 
+enum PrMode {
+    Off,
+    Loading { _task: Task<()> },
+    On,
+    Unavailable(&'static str),
+}
+
 pub(crate) struct FileBrowser {
     root: PathBuf,
     file_tree: FileTree,
+    pull_request: PullRequestLookup,
+    pull_request_task: Option<Task<()>>,
+    pr_mode: PrMode,
+    _pull_request_activation: gpui::Subscription,
     preview: Option<Preview>,
     picker: Option<FilePicker>,
     workspace_focus: gpui::FocusHandle,
@@ -864,8 +1000,17 @@ impl FileBrowser {
                 .map(|entry| entry.path.as_path()),
             cx.background_executor(),
         );
+        let pull_request_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_pull_request(cx);
+            }
+        });
         let mut browser = Self {
             file_tree: FileTree::new(entries),
+            pull_request: PullRequestLookup::Checking,
+            pull_request_task: None,
+            pr_mode: PrMode::Off,
+            _pull_request_activation: pull_request_activation,
             root,
             preview: None,
             picker: None,
@@ -885,10 +1030,105 @@ impl FileBrowser {
             reference_task: None,
         };
         browser.enable_graph_ignore_filter(cx);
+        browser.refresh_pull_request(cx);
         for startup in startups {
             browser.track_startup(startup, cx);
         }
         browser
+    }
+
+    fn refresh_pull_request(&mut self, cx: &mut Context<Self>) {
+        if self.pull_request_task.is_some() {
+            return;
+        }
+        if !matches!(self.pull_request, PullRequestLookup::Open(_)) {
+            self.pull_request = PullRequestLookup::Checking;
+            cx.notify();
+        }
+        let root = self.root.clone();
+        let lookup = cx
+            .background_executor()
+            .spawn(async move { PullRequest::for_current_branch(&root).await });
+        self.pull_request_task = Some(cx.spawn(async move |this, cx| {
+            let pull_request = lookup.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pull_request_task = None;
+                this.update_pull_request(pull_request, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn update_pull_request(&mut self, lookup: PullRequestLookup, cx: &mut Context<Self>) {
+        let same_pr = matches!(
+            (&self.pull_request, &lookup),
+            (PullRequestLookup::Open(old), PullRequestLookup::Open(new)) if old.url == new.url,
+        );
+        let changed = matches!(
+            (&self.pull_request, &lookup),
+            (PullRequestLookup::Open(old), PullRequestLookup::Open(new))
+                if !old.same_revision(new),
+        );
+        self.pull_request = lookup;
+        if !same_pr && !matches!(self.pr_mode, PrMode::Off) {
+            self.pr_mode = PrMode::Off;
+            self.apply_pr_filter(None);
+        } else if same_pr && changed && matches!(self.pr_mode, PrMode::On | PrMode::Loading { .. })
+        {
+            self.load_pr_filter(cx);
+        }
+    }
+
+    fn toggle_pr_mode(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.pr_mode, PrMode::Off | PrMode::Unavailable(_)) {
+            self.load_pr_filter(cx);
+        } else {
+            self.pr_mode = PrMode::Off;
+            self.apply_pr_filter(None);
+            cx.notify();
+        }
+    }
+
+    fn load_pr_filter(&mut self, cx: &mut Context<Self>) {
+        let PullRequestLookup::Open(pr) = &self.pull_request else {
+            return;
+        };
+        let pr = pr.clone();
+        let root = self.root.clone();
+        let work = cx.background_executor().spawn(async move {
+            let changed = pr.changed_files(&root).await?;
+            Ok(PrFileFilter::new(
+                &root,
+                &changed.workspace_prefix,
+                changed.filenames,
+            ))
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(filter) => {
+                        this.pr_mode = PrMode::On;
+                        this.apply_pr_filter(Some(filter));
+                    }
+                    Err(reason) => {
+                        this.pr_mode = PrMode::Unavailable(reason);
+                        this.apply_pr_filter(None);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.pr_mode = PrMode::Loading { _task: task };
+        cx.notify();
+    }
+
+    fn apply_pr_filter(&mut self, filter: Option<PrFileFilter>) {
+        self.file_tree.set_pr_filter(&self.root, filter);
+        self.entries_scroll = UniformListScrollHandle::new();
+        if let Some(path) = self.preview.as_ref().map(|preview| preview.path.clone()) {
+            self.reveal_file_in_tree(&path);
+        }
     }
 
     fn track_startup(&mut self, (name, startup): Startup, cx: &mut Context<Self>) {
@@ -2082,6 +2322,11 @@ impl FileBrowser {
                     .on_click(cx.listener(|this, _, window, cx| this.open_file_picker(window, cx)))
                     .child("Find file…"),
             )
+            .children(self.render_pull_request_status(cx))
+            .when(
+                matches!(self.pull_request, PullRequestLookup::Open(_)),
+                |bar| bar.child(self.render_pr_mode(cx)),
+            )
             .child(Self::status_item("activity-status", activity, None).flex_1())
             .child(
                 Self::status_item(
@@ -2091,6 +2336,101 @@ impl FileBrowser {
                 )
                 .max_w(relative(0.7)),
             )
+    }
+
+    fn render_pr_mode(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let (label, detail, active) = match self.pr_mode {
+            PrMode::Off => (
+                "PR mode",
+                "Show only files changed in this pull request.",
+                false,
+            ),
+            PrMode::Loading { .. } => ("PR mode…", "Loading changed files. Click to cancel.", true),
+            PrMode::On => ("PR mode", "PR mode is on. Click to show all files.", true),
+            PrMode::Unavailable(reason) => ("PR mode: Retry", reason, false),
+        };
+        div()
+            .id("pr-mode")
+            .role(gpui::Role::Button)
+            .aria_label(detail)
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgb(if active { ACTIVE_BG } else { CARD_BG }))
+            .text_color(rgb(if active { ACCENT } else { TEXT_COLOR }))
+            .hover(|button| button.bg(rgb(HOVER_BG)))
+            .tooltip(move |_, cx| cx.new(|_| TextTooltip(detail.into())).into())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_pr_mode(cx)))
+            .child(label)
+    }
+
+    fn render_pull_request(pr: &PullRequest, cx: &Context<Self>) -> Stateful<Div> {
+        let label = format!("PR #{}", pr.number);
+        let url = pr.url.clone();
+        div()
+            .id("branch-pull-request")
+            .role(gpui::Role::Button)
+            .aria_label(format!("{label}: {}", pr.title))
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .min_w_0()
+            .max_w(relative(0.35))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|button| button.bg(rgb(HOVER_BG)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url.as_str())))
+            .child(div().flex_shrink_0().text_color(rgb(ACCENT)).child(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .child(Self::ellipsized_text(
+                        "pull-request-title",
+                        pr.title.clone(),
+                    )),
+            )
+    }
+
+    fn render_pull_request_status(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let (label, detail) = match &self.pull_request {
+            PullRequestLookup::Open(pr) => return Some(Self::render_pull_request(pr, cx)),
+            PullRequestLookup::NotRepository => return None,
+            PullRequestLookup::Checking => {
+                ("Checking PR…", "Checking GitHub for the current branch.")
+            }
+            PullRequestLookup::NoOpen => (
+                "No open PR",
+                "GitHub found no open pull request for this branch. Click to retry.",
+            ),
+            PullRequestLookup::Unavailable(reason) => ("PR unavailable", *reason),
+        };
+        let retry = self.pull_request_task.is_none();
+        Some(
+            div()
+                .id("branch-pull-request-status")
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .aria_label(detail)
+                .tooltip(move |_, cx| cx.new(|_| TextTooltip(detail.into())).into())
+                .when(retry, |button| {
+                    button
+                        .role(gpui::Role::Button)
+                        .cursor_pointer()
+                        .hover(|button| button.bg(rgb(HOVER_BG)))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_pull_request(cx)))
+                })
+                .child(label),
+        )
     }
 
     fn open_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
